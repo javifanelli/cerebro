@@ -12,12 +12,16 @@ Pensado para correr 24/7 en la Raspberry (ver README.md). Solo pide formas
 Uso:
     venv/bin/python conseguir_maquina.py            # intenta hasta que sale
     venv/bin/python conseguir_maquina.py --probar   # revisa todo y manda un Telegram de prueba, sin pedir la maquina
+
+Mientras busca, si le escribis al bot de Telegram (por ejemplo /estado) te contesta como
+va: cuantos intentos lleva y cuando fue el ultimo. Solo le contesta al chat de config.json.
 """
 import json
 import logging
 import os
 import random
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +36,25 @@ MAX_GB_GRATIS = 24
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('oracle')
+
+# Como va la busqueda (lo lee el que contesta por Telegram, desde otro hilo)
+estado = {
+    'fase': 'arrancando',        # arrancando, buscando, prendiendo, conseguida, frenado
+    'desde': time.time(),
+    'intentos': 0,
+    'ultimo_intento': None,      # hora del ultimo pedido a Oracle
+    'ultimo_resultado': '',      # que contesto Oracle
+}
+candado = threading.Lock()
+
+
+def anotar(**cambios):
+    with candado:
+        estado.update(cambios)
+
+
+def hora(t) -> str:
+    return time.strftime('%d/%m %H:%M:%S', time.localtime(t)) if t else 'todavia ninguno'
 
 
 # ─── Configuracion ───────────────────────────────────────────────────────────
@@ -52,23 +75,67 @@ def leer_config() -> dict:
 
 # ─── Telegram ────────────────────────────────────────────────────────────────
 
-def avisar(cfg: dict, texto: str):
-    """Manda un mensaje por Telegram. Si falla, solo lo anota (no corta el programa)."""
-    token, chat = cfg.get('telegram_token'), cfg.get('telegram_chat_id')
-    if not token or not chat:
-        log.warning('Telegram sin configurar; el mensaje era: %s', texto)
-        return
-    datos = urllib.parse.urlencode({'chat_id': chat, 'text': texto}).encode('utf-8')
+def telegram(cfg: dict, metodo: str, datos: dict, espera_s=20):
+    """Llama a la API de Telegram y devuelve lo que contesta (o None si fallo).
+    Los errores se anotan sin el token."""
+    datos = urllib.parse.urlencode(datos).encode('utf-8')
     try:
-        urllib.request.urlopen('https://api.telegram.org/bot%s/sendMessage' % token, datos, timeout=20).read()
-    except urllib.error.HTTPError as e:        # Telegram explica que paso (sin el token en el log)
+        url = 'https://api.telegram.org/bot%s/%s' % (cfg['telegram_token'], metodo)
+        return json.loads(urllib.request.urlopen(url, datos, timeout=espera_s).read().decode('utf-8'))
+    except urllib.error.HTTPError as e:        # Telegram explica que paso
         try:
             motivo = json.loads(e.read().decode('utf-8')).get('description', '')
         except Exception:
             motivo = ''
-        log.warning('No pude mandar el Telegram: %s %s', e.code, motivo)
+        log.warning('Telegram (%s): %s %s', metodo, e.code, motivo)
     except Exception as e:
-        log.warning('No pude mandar el Telegram (%s)', type(e).__name__)
+        log.warning('Telegram (%s): %s', metodo, type(e).__name__)
+    return None
+
+
+def avisar(cfg: dict, texto: str):
+    """Manda un mensaje por Telegram. Si falla, solo lo anota (no corta el programa)."""
+    if not cfg.get('telegram_token') or not cfg.get('telegram_chat_id'):
+        log.warning('Telegram sin configurar; el mensaje era: %s', texto)
+        return
+    telegram(cfg, 'sendMessage', {'chat_id': cfg['telegram_chat_id'], 'text': texto})
+
+
+def resumen() -> str:
+    with candado:
+        e = dict(estado)
+    fases = {
+        'arrancando': 'Arrancando (buscando la red y la imagen)',
+        'buscando': 'Buscando la maquina',
+        'prendiendo': '¡La consegui! Esperando a que prenda',
+        'conseguida': '¡Maquina conseguida!',
+        'frenado': 'Frenado',
+    }
+    horas = (time.time() - e['desde']) / 3600
+    return ('%s.\nIntentos: %d (en %.1f horas)\nUltimo intento: %s\nResultado: %s'
+            % (fases.get(e['fase'], e['fase']), e['intentos'], horas,
+               hora(e['ultimo_intento']), e['ultimo_resultado'] or '-'))
+
+
+def escuchar_telegram(cfg: dict):
+    """Contesta el estado a cualquier mensaje que llegue del chat de config.json.
+    Corre en su propio hilo; a los mensajes de otros chats no les contesta."""
+    mi_chat = str(cfg['telegram_chat_id'])
+    # Saltear los mensajes viejos (los de antes de arrancar)
+    r = telegram(cfg, 'getUpdates', {'offset': -1, 'timeout': 0})
+    proximo = r['result'][-1]['update_id'] + 1 if r and r.get('result') else 0
+    while True:
+        r = telegram(cfg, 'getUpdates', {'offset': proximo, 'timeout': 50}, espera_s=60)
+        if r is None:                          # sin internet, o un error: esperar un poco
+            time.sleep(30)
+            continue
+        for u in r.get('result', []):
+            proximo = u['update_id'] + 1
+            chat = str(u.get('message', {}).get('chat', {}).get('id', ''))
+            if chat == mi_chat:
+                avisar(cfg, resumen())
+            elif chat:
+                log.warning('Me escribieron de otro chat (%s): no contesto', chat)
 
 
 # ─── Oracle ──────────────────────────────────────────────────────────────────
@@ -147,6 +214,9 @@ def main():
     tamanos = cfg.get('tamanos') or [{'ocpu': 4, 'memoria_gb': 24}]
     espera = int(cfg.get('espera_s', 90))
 
+    if not '--probar' in sys.argv and cfg.get('telegram_token') and cfg.get('telegram_chat_id'):
+        threading.Thread(target=escuchar_telegram, args=(cfg,), daemon=True).start()
+
     o = Oracle(cfg)
     zona, imagen, subred = o.zona(), o.imagen(), o.subred()
     log.info('Zona %s, imagen y subred encontradas. Tamanos a probar: %s', zona,
@@ -159,17 +229,23 @@ def main():
 
     existente = o.ya_existe()
     if existente:
+        anotar(fase='conseguida')
         log.info('Ya existe una maquina "%s" (%s): no pido otra', cfg['nombre'], existente.lifecycle_state)
         return
 
-    avisar(cfg, 'Empece a buscar la maquina de Oracle. Te aviso cuando salga.')
+    anotar(fase='buscando')
+    avisar(cfg, 'Empece a buscar la maquina de Oracle. Te aviso cuando salga.\n'
+                'Escribime cualquier cosa (por ejemplo /estado) y te cuento como va.')
     intentos, ultimo_resumen = 0, time.time()
     while True:
         for t in tamanos:
             intentos += 1
+            anotar(intentos=intentos, ultimo_intento=time.time())
             try:
                 maquina = o.pedir(zona, imagen, subred, t['ocpu'], t['memoria_gb'])
             except oci.exceptions.ServiceError as e:
+                anotar(ultimo_resultado='%d OCPU/%d GB: %s %s' % (t['ocpu'], t['memoria_gb'], e.status,
+                                                                    (e.message or e.code or '').strip()))
                 if e.status == 500 or 'capacity' in (e.message or '').lower():
                     log.info('Sin lugar para %d OCPU/%d GB (intento %d)', t['ocpu'], t['memoria_gb'], intentos)
                     continue
@@ -178,6 +254,7 @@ def main():
                     time.sleep(espera * 3)
                     continue
                 if e.code == 'LimitExceeded':      # ya hay maquinas A1 usando lo gratis
+                    anotar(fase='frenado')
                     avisar(cfg, 'Oracle dice que ya se uso todo lo gratis de Ampere (LimitExceeded). Paro.')
                     log.error('LimitExceeded: %s', e.message)
                     return
@@ -188,9 +265,11 @@ def main():
                 log.warning('Error de Oracle %s %s: %s', e.status, e.code, e.message)
                 continue
             except Exception as e:                 # sin internet, etc.: seguir intentando
+                anotar(ultimo_resultado='sin conexion con Oracle (%s)' % type(e).__name__)
                 log.warning('No pude hablar con Oracle (%s)', e)
                 continue
 
+            anotar(fase='prendiendo', ultimo_resultado='%d OCPU/%d GB: ¡salio!' % (t['ocpu'], t['memoria_gb']))
             log.info('¡Salio! %d OCPU/%d GB. Esperando a que prenda...', t['ocpu'], t['memoria_gb'])
             try:
                 ip = o.esperar_ip(maquina)
@@ -199,6 +278,7 @@ def main():
             avisar(cfg, '¡Conseguimos la maquina de Oracle! %d OCPU y %d GB, despues de %d intentos.\n'
                         'IP publica: %s\nPara entrar: ssh -i ~/.ssh/oracle ubuntu@%s'
                    % (t['ocpu'], t['memoria_gb'], intentos, ip, ip))
+            anotar(fase='conseguida')
             log.info('Listo, ya avise por Telegram')
             return
 

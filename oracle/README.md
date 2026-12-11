@@ -87,6 +87,9 @@ journalctl -u buscar-maquina -f        # para ver como va
 
 - Avisa cuando **empieza**, una vez **por dia** (para saber que sigue vivo) y cuando
   **consigue la maquina**.
+- **Si le escribis al bot** (cualquier cosa, por ejemplo `/estado`), te contesta como va:
+  cuantos intentos lleva, cuando fue el ultimo y que dijo Oracle. Solo le contesta a tu chat
+  (el de `config.json`); a cualquier otro lo ignora.
 - Cuando la consigue, termina solo y no vuelve a pedir otra.
 - Si ya hay una maquina con ese nombre, no pide otra.
 - Si la configuracion esta mal (la llave de Oracle, por ejemplo), avisa por Telegram y se frena.
