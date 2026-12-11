@@ -212,7 +212,9 @@ def main():
             llave = f.read().strip()
     cfg['_llave_publica'] = llave
     tamanos = cfg.get('tamanos') or [{'ocpu': 4, 'memoria_gb': 24}]
-    espera = int(cfg.get('espera_s', 90))
+    espera = max(60, int(cfg.get('espera_s', 90)))  # menos de 60 s y Oracle se enoja (429)
+    pausa_tamanos = 20                         # entre un tamaño y el otro, para no pedir de golpe
+    castigo = 0                                # espera de mas cuando Oracle dice "muy seguido" (429)
 
     if not '--probar' in sys.argv and cfg.get('telegram_token') and cfg.get('telegram_chat_id'):
         threading.Thread(target=escuchar_telegram, args=(cfg,), daemon=True).start()
@@ -238,7 +240,9 @@ def main():
                 'Escribime cualquier cosa (por ejemplo /estado) y te cuento como va.')
     intentos, ultimo_resumen = 0, time.time()
     while True:
-        for t in tamanos:
+        for n, t in enumerate(tamanos):
+            if n > 0:
+                time.sleep(pausa_tamanos)
             intentos += 1
             anotar(intentos=intentos, ultimo_intento=time.time())
             try:
@@ -246,12 +250,13 @@ def main():
             except oci.exceptions.ServiceError as e:
                 anotar(ultimo_resultado='%d OCPU/%d GB: %s %s' % (t['ocpu'], t['memoria_gb'], e.status,
                                                                     (e.message or e.code or '').strip()))
+                if e.status == 429:                # pedimos muy seguido: cada vez esperar mas (hasta 30 min)
+                    castigo = min(max(castigo * 2, espera * 2), 30 * 60)
+                    log.warning('Oracle dice que pedimos muy seguido; la proxima vuelta espero %d s mas', castigo)
+                    break                          # no probar el otro tamaño ahora
+                castigo = 0
                 if e.status == 500 or 'capacity' in (e.message or '').lower():
                     log.info('Sin lugar para %d OCPU/%d GB (intento %d)', t['ocpu'], t['memoria_gb'], intentos)
-                    continue
-                if e.status == 429:                # pedimos muy seguido: esperar mas
-                    log.warning('Oracle dice que pedimos muy seguido; espero un rato mas')
-                    time.sleep(espera * 3)
                     continue
                 if e.code == 'LimitExceeded':      # ya hay maquinas A1 usando lo gratis
                     anotar(fase='frenado')
@@ -286,7 +291,9 @@ def main():
         if time.time() - ultimo_resumen > 24 * 3600:
             avisar(cfg, 'Sigo buscando la maquina de Oracle (%d intentos hasta ahora).' % intentos)
             ultimo_resumen = time.time()
-        time.sleep(espera + random.randint(0, 30))
+        if castigo:
+            anotar(ultimo_resultado=estado['ultimo_resultado'] + ' (espero %d min de mas)' % (castigo // 60))
+        time.sleep(espera + castigo + random.randint(0, 30))
 
 
 if __name__ == '__main__':
