@@ -68,6 +68,11 @@ Hace falta tener **Ollama** andando con el modelo `qwen2.5:1.5b` (`ollama pull q
    journalctl -u trumi-cerebro -f        # para ver que esta haciendo
    ```
 
+## ☁️ En la nube (Oracle)
+
+La Raspberry es lenta para el cerebro. En [oracle/](oracle/) hay un programa que consigue
+una maquina gratis de Oracle (que casi nunca tiene lugar) y avisa por Telegram cuando sale.
+
 ## 🧪 Probar desde la compu (antes de conectar a Trumi)
 
 `probar.py` usa solo Python, sin instalar nada:

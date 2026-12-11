@@ -1,0 +1,20 @@
+# Servicio para que la Raspberry busque la maquina de Oracle todo el tiempo (ver README.md).
+# Reemplazar USUARIO por tu usuario de la Raspberry.
+# Cuando consigue la maquina, el programa termina bien y el servicio no vuelve a arrancar.
+[Unit]
+Description=Buscar la maquina gratis de Oracle para el cerebro de Trumi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=USUARIO
+WorkingDirectory=/home/USUARIO/cerebro/oracle
+ExecStart=/home/USUARIO/cerebro/oracle/venv/bin/python conseguir_maquina.py
+Restart=on-failure
+RestartSec=60
+# Si sale con 2 es que la configuracion esta mal: no tiene sentido reintentar
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

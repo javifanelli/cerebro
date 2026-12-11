@@ -1,0 +1,18 @@
+{
+  "nombre": "cerebro",
+  "llave_publica": "ssh-ed25519 AAAA...pega-aca-tu-llave-publica... oracle-cerebro",
+
+  "tamanos": [
+    {"ocpu": 4, "memoria_gb": 24},
+    {"ocpu": 2, "memoria_gb": 12}
+  ],
+  "espera_s": 90,
+  "ubuntu": "24.04",
+
+  "telegram_token": "123456:ABC-el-token-de-tu-bot",
+  "telegram_chat_id": "tu-chat-id",
+
+  "oci_config": "~/.oci/config",
+  "compartimento": "",
+  "subred": ""
+}

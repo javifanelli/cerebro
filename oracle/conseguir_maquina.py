@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""
+Conseguir la maquina gratis de Oracle (VM.Standard.A1.Flex) para el cerebro de Trumi.
+
+En muchas regiones Oracle casi nunca tiene lugar libre para las maquinas A1 gratis
+("Out of host capacity"). Este programa la pide una y otra vez hasta que sale, y
+cuando sale avisa por Telegram con la IP publica.
+
+Pensado para correr 24/7 en la Raspberry (ver README.md). Solo pide formas
+"Always Free" (como mucho 4 OCPU y 24 GB en total), asi que no deberia costar nada.
+
+Uso:
+    venv/bin/python conseguir_maquina.py            # intenta hasta que sale
+    venv/bin/python conseguir_maquina.py --probar   # revisa todo y manda un Telegram de prueba, sin pedir la maquina
+"""
+import json
+import logging
+import os
+import random
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+import oci
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+FORMA = 'VM.Standard.A1.Flex'
+MAX_OCPU_GRATIS = 4                 # lo "Always Free" de Ampere: 4 OCPU y 24 GB en total
+MAX_GB_GRATIS = 24
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger('oracle')
+
+
+# ─── Configuracion ───────────────────────────────────────────────────────────
+
+def leer_config() -> dict:
+    ruta = os.path.join(AQUI, 'config.json')
+    if not os.path.exists(ruta):
+        log.error('Falta config.json: copia config.ejemplo.json como config.json y completalo')
+        sys.exit(2)
+    with open(ruta, encoding='utf-8') as f:
+        cfg = json.load(f)
+    for forma in cfg.get('tamanos', []):
+        if forma['ocpu'] > MAX_OCPU_GRATIS or forma['memoria_gb'] > MAX_GB_GRATIS:
+            log.error('En "tamanos" hay uno mas grande que lo gratis (4 OCPU, 24 GB): no lo pido')
+            sys.exit(2)
+    return cfg
+
+
+# ─── Telegram ────────────────────────────────────────────────────────────────
+
+def avisar(cfg: dict, texto: str):
+    """Manda un mensaje por Telegram. Si falla, solo lo anota (no corta el programa)."""
+    token, chat = cfg.get('telegram_token'), cfg.get('telegram_chat_id')
+    if not token or not chat:
+        log.warning('Telegram sin configurar; el mensaje era: %s', texto)
+        return
+    datos = urllib.parse.urlencode({'chat_id': chat, 'text': texto}).encode('utf-8')
+    try:
+        urllib.request.urlopen('https://api.telegram.org/bot%s/sendMessage' % token, datos, timeout=20).read()
+    except Exception as e:                     # sin el token en el log
+        log.warning('No pude mandar el Telegram (%s)', type(e).__name__)
+
+
+# ─── Oracle ──────────────────────────────────────────────────────────────────
+
+class Oracle:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.oci = oci.config.from_file(os.path.expanduser(cfg.get('oci_config', '~/.oci/config')))
+        oci.config.validate_config(self.oci)
+        # El compartimento: si no se dice otro, el principal (el "root", que es el tenancy)
+        self.compartimento = cfg.get('compartimento') or self.oci['tenancy']
+        self.identidad = oci.identity.IdentityClient(self.oci)
+        self.compute = oci.core.ComputeClient(self.oci)
+        self.red = oci.core.VirtualNetworkClient(self.oci)
+
+    def zona(self) -> str:
+        zonas = self.identidad.list_availability_domains(self.compartimento).data
+        return zonas[0].name
+
+    def imagen(self) -> str:
+        imagenes = self.compute.list_images(
+            self.compartimento,
+            operating_system='Canonical Ubuntu',
+            operating_system_version=self.cfg.get('ubuntu', '24.04'),
+            shape=FORMA, sort_by='TIMECREATED', sort_order='DESC').data
+        if not imagenes:
+            raise RuntimeError('No encontre la imagen de Ubuntu %s para %s' % (self.cfg.get('ubuntu', '24.04'), FORMA))
+        return imagenes[0].id
+
+    def subred(self) -> str:
+        if self.cfg.get('subred'):
+            return self.cfg['subred']
+        publicas = [s for s in self.red.list_subnets(self.compartimento).data
+                    if not s.prohibit_public_ip_on_vnic and s.lifecycle_state == 'AVAILABLE']
+        if not publicas:
+            raise RuntimeError('No hay ninguna subred publica: crea una red con el asistente (ver README.md)')
+        return publicas[0].id
+
+    def ya_existe(self):
+        """Si ya hay una maquina con este nombre (que no este borrada), la devuelve"""
+        for m in self.compute.list_instances(self.compartimento, display_name=self.cfg['nombre']).data:
+            if m.lifecycle_state not in ('TERMINATED', 'TERMINATING'):
+                return m
+        return None
+
+    def pedir(self, zona, imagen, subred, ocpu, memoria_gb):
+        detalles = oci.core.models.LaunchInstanceDetails(
+            availability_domain=zona,
+            compartment_id=self.compartimento,
+            display_name=self.cfg['nombre'],
+            shape=FORMA,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=ocpu, memory_in_gbs=memoria_gb),
+            source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=imagen),
+            create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subred, assign_public_ip=True),
+            metadata={'ssh_authorized_keys': self.cfg['_llave_publica']},
+        )
+        return self.compute.launch_instance(detalles).data
+
+    def esperar_ip(self, maquina) -> str:
+        """Espera a que la maquina este prendida y devuelve su IP publica"""
+        oci.wait_until(self.compute, self.compute.get_instance(maquina.id), 'lifecycle_state', 'RUNNING',
+                       max_wait_seconds=900)
+        enlaces = self.compute.list_vnic_attachments(self.compartimento, instance_id=maquina.id).data
+        return self.red.get_vnic(enlaces[0].vnic_id).data.public_ip or '(sin IP publica)'
+
+
+# ─── El programa ─────────────────────────────────────────────────────────────
+
+def main():
+    cfg = leer_config()
+    llave = cfg['llave_publica'].strip()       # la llave misma ("ssh-ed25519 AAAA...") o la ruta a un .pub
+    if not llave.startswith('ssh-'):
+        with open(os.path.expanduser(llave), encoding='utf-8') as f:
+            llave = f.read().strip()
+    cfg['_llave_publica'] = llave
+    tamanos = cfg.get('tamanos') or [{'ocpu': 4, 'memoria_gb': 24}]
+    espera = int(cfg.get('espera_s', 90))
+
+    o = Oracle(cfg)
+    zona, imagen, subred = o.zona(), o.imagen(), o.subred()
+    log.info('Zona %s, imagen y subred encontradas. Tamanos a probar: %s', zona,
+             ', '.join('%d OCPU/%d GB' % (t['ocpu'], t['memoria_gb']) for t in tamanos))
+
+    if '--probar' in sys.argv:
+        avisar(cfg, 'Prueba: el buscador de la maquina de Oracle esta bien configurado.')
+        log.info('Todo bien configurado (no pedi ninguna maquina)')
+        return
+
+    existente = o.ya_existe()
+    if existente:
+        log.info('Ya existe una maquina "%s" (%s): no pido otra', cfg['nombre'], existente.lifecycle_state)
+        return
+
+    avisar(cfg, 'Empece a buscar la maquina de Oracle. Te aviso cuando salga.')
+    intentos, ultimo_resumen = 0, time.time()
+    while True:
+        for t in tamanos:
+            intentos += 1
+            try:
+                maquina = o.pedir(zona, imagen, subred, t['ocpu'], t['memoria_gb'])
+            except oci.exceptions.ServiceError as e:
+                if e.status == 500 or 'capacity' in (e.message or '').lower():
+                    log.info('Sin lugar para %d OCPU/%d GB (intento %d)', t['ocpu'], t['memoria_gb'], intentos)
+                    continue
+                if e.status == 429:                # pedimos muy seguido: esperar mas
+                    log.warning('Oracle dice que pedimos muy seguido; espero un rato mas')
+                    time.sleep(espera * 3)
+                    continue
+                if e.code == 'LimitExceeded':      # ya hay maquinas A1 usando lo gratis
+                    avisar(cfg, 'Oracle dice que ya se uso todo lo gratis de Ampere (LimitExceeded). Paro.')
+                    log.error('LimitExceeded: %s', e.message)
+                    return
+                if e.status in (401, 404):         # clave o datos mal: no tiene sentido seguir
+                    avisar(cfg, 'El buscador de Oracle se freno: %s (%s). Revisa la configuracion.' % (e.code, e.status))
+                    log.error('%s %s: %s', e.status, e.code, e.message)
+                    sys.exit(2)                    # 2: configuracion mal, el servicio no reintenta
+                log.warning('Error de Oracle %s %s: %s', e.status, e.code, e.message)
+                continue
+            except Exception as e:                 # sin internet, etc.: seguir intentando
+                log.warning('No pude hablar con Oracle (%s)', e)
+                continue
+
+            log.info('¡Salio! %d OCPU/%d GB. Esperando a que prenda...', t['ocpu'], t['memoria_gb'])
+            try:
+                ip = o.esperar_ip(maquina)
+            except Exception as e:
+                ip = '(no la pude averiguar: %s)' % type(e).__name__
+            avisar(cfg, '¡Conseguimos la maquina de Oracle! %d OCPU y %d GB, despues de %d intentos.\n'
+                        'IP publica: %s\nPara entrar: ssh -i ~/.ssh/oracle ubuntu@%s'
+                   % (t['ocpu'], t['memoria_gb'], intentos, ip, ip))
+            log.info('Listo, ya avise por Telegram')
+            return
+
+        # Un resumen por Telegram una vez por dia, para saber que sigue vivo
+        if time.time() - ultimo_resumen > 24 * 3600:
+            avisar(cfg, 'Sigo buscando la maquina de Oracle (%d intentos hasta ahora).' % intentos)
+            ultimo_resumen = time.time()
+        time.sleep(espera + random.randint(0, 30))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
