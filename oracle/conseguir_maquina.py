@@ -19,6 +19,7 @@ import os
 import random
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -60,7 +61,13 @@ def avisar(cfg: dict, texto: str):
     datos = urllib.parse.urlencode({'chat_id': chat, 'text': texto}).encode('utf-8')
     try:
         urllib.request.urlopen('https://api.telegram.org/bot%s/sendMessage' % token, datos, timeout=20).read()
-    except Exception as e:                     # sin el token en el log
+    except urllib.error.HTTPError as e:        # Telegram explica que paso (sin el token en el log)
+        try:
+            motivo = json.loads(e.read().decode('utf-8')).get('description', '')
+        except Exception:
+            motivo = ''
+        log.warning('No pude mandar el Telegram: %s %s', e.code, motivo)
+    except Exception as e:
         log.warning('No pude mandar el Telegram (%s)', type(e).__name__)
 
 
