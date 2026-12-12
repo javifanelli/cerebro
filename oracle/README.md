@@ -58,8 +58,8 @@ En `config.json`:
 |---|---|
 | `nombre` | El nombre de la maquina en Oracle (`cerebro`) |
 | `llave_publica` | La llave **publica** para entrar por SSH: la linea `ssh-ed25519 AAAA...` que muestra `Get-Content $HOME\.ssh\oracle.pub` en la compu |
-| `tamanos` | Que tamaños probar, en orden (primero el grande; si no hay, uno mas chico) |
-| `espera_s` | Cuantos segundos esperar entre vuelta y vuelta (no menos de 60, o Oracle se enoja) |
+| `tamanos` | Que tamaños probar. Pide uno por vez, rotando: el primero, despues el segundo, y vuelve a empezar |
+| `espera_s` | Cuantos segundos esperar entre un pedido y el siguiente (como minimo 60, o Oracle se enoja y contesta 429) |
 | `telegram_token`, `telegram_chat_id` | Los del paso 2 |
 | `compartimento`, `subred` | Dejalos vacios: usa el principal y la primera subred publica que encuentre |
 

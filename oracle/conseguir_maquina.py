@@ -213,7 +213,6 @@ def main():
     cfg['_llave_publica'] = llave
     tamanos = cfg.get('tamanos') or [{'ocpu': 4, 'memoria_gb': 24}]
     espera = max(60, int(cfg.get('espera_s', 90)))  # menos de 60 s y Oracle se enoja (429)
-    pausa_tamanos = 20                         # entre un tamaño y el otro, para no pedir de golpe
     castigo = 0                                # espera de mas cuando Oracle dice "muy seguido" (429)
 
     if not '--probar' in sys.argv and cfg.get('telegram_token') and cfg.get('telegram_chat_id'):
@@ -240,40 +239,38 @@ def main():
                 'Escribime cualquier cosa (por ejemplo /estado) y te cuento como va.')
     intentos, ultimo_resumen = 0, time.time()
     while True:
-        for n, t in enumerate(tamanos):
-            if n > 0:
-                time.sleep(pausa_tamanos)
-            intentos += 1
-            anotar(intentos=intentos, ultimo_intento=time.time())
-            try:
-                maquina = o.pedir(zona, imagen, subred, t['ocpu'], t['memoria_gb'])
-            except oci.exceptions.ServiceError as e:
-                anotar(ultimo_resultado='%d OCPU/%d GB: %s %s' % (t['ocpu'], t['memoria_gb'], e.status,
-                                                                    (e.message or e.code or '').strip()))
-                if e.status == 429:                # pedimos muy seguido: cada vez esperar mas (hasta 30 min)
-                    castigo = min(max(castigo * 2, espera * 2), 30 * 60)
-                    log.warning('Oracle dice que pedimos muy seguido; la proxima vuelta espero %d s mas', castigo)
-                    break                          # no probar el otro tamaño ahora
+        # Un solo pedido por vuelta, rotando los tamaños (4/24, 2/12, 4/24...): asi Oracle
+        # recibe un pedido parejo cada "espera_s" y no se enoja (429)
+        t = tamanos[intentos % len(tamanos)]
+        intentos += 1
+        anotar(intentos=intentos, ultimo_intento=time.time())
+        try:
+            maquina = o.pedir(zona, imagen, subred, t['ocpu'], t['memoria_gb'])
+        except oci.exceptions.ServiceError as e:
+            anotar(ultimo_resultado='%d OCPU/%d GB: %s %s' % (t['ocpu'], t['memoria_gb'], e.status,
+                                                                (e.message or e.code or '').strip()))
+            if e.status == 429:                    # pedimos muy seguido: cada vez esperar mas (hasta 30 min)
+                castigo = min(max(castigo * 2, espera * 2), 30 * 60)
+                log.warning('Oracle dice que pedimos muy seguido; la proxima vez espero %d s mas', castigo)
+            else:
                 castigo = 0
                 if e.status == 500 or 'capacity' in (e.message or '').lower():
                     log.info('Sin lugar para %d OCPU/%d GB (intento %d)', t['ocpu'], t['memoria_gb'], intentos)
-                    continue
-                if e.code == 'LimitExceeded':      # ya hay maquinas A1 usando lo gratis
+                elif e.code == 'LimitExceeded':    # ya hay maquinas A1 usando lo gratis
                     anotar(fase='frenado')
                     avisar(cfg, 'Oracle dice que ya se uso todo lo gratis de Ampere (LimitExceeded). Paro.')
                     log.error('LimitExceeded: %s', e.message)
                     return
-                if e.status in (401, 404):         # clave o datos mal: no tiene sentido seguir
+                elif e.status in (401, 404):       # clave o datos mal: no tiene sentido seguir
                     avisar(cfg, 'El buscador de Oracle se freno: %s (%s). Revisa la configuracion.' % (e.code, e.status))
                     log.error('%s %s: %s', e.status, e.code, e.message)
                     sys.exit(2)                    # 2: configuracion mal, el servicio no reintenta
-                log.warning('Error de Oracle %s %s: %s', e.status, e.code, e.message)
-                continue
-            except Exception as e:                 # sin internet, etc.: seguir intentando
-                anotar(ultimo_resultado='sin conexion con Oracle (%s)' % type(e).__name__)
-                log.warning('No pude hablar con Oracle (%s)', e)
-                continue
-
+                else:
+                    log.warning('Error de Oracle %s %s: %s', e.status, e.code, e.message)
+        except Exception as e:                     # sin internet, etc.: seguir intentando
+            anotar(ultimo_resultado='sin conexion con Oracle (%s)' % type(e).__name__)
+            log.warning('No pude hablar con Oracle (%s)', e)
+        else:
             anotar(fase='prendiendo', ultimo_resultado='%d OCPU/%d GB: ¡salio!' % (t['ocpu'], t['memoria_gb']))
             log.info('¡Salio! %d OCPU/%d GB. Esperando a que prenda...', t['ocpu'], t['memoria_gb'])
             try:
@@ -294,7 +291,6 @@ def main():
         if castigo:
             anotar(ultimo_resultado=estado['ultimo_resultado'] + ' (espero %d min de mas)' % (castigo // 60))
         time.sleep(espera + castigo + random.randint(0, 30))
-
 
 if __name__ == '__main__':
     try:
